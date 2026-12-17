@@ -194,6 +194,10 @@ REASONS = {
     'recipient_blocked': (
         'This person has put you on their own block list', RECIPIENT,
         SUPPRESS),
+    'forward_refused': (
+        'The address forwards elsewhere, and the next server refused the '
+        'forwarding server, not you',
+        RECIPIENT, REVIEW),
 
     'blocklisted': (
         'Your sending domain or IP is on a public blocklist', REPUTATION,
@@ -233,6 +237,9 @@ REASONS = {
         TRANSIENT, RETRY),
     'expired': (
         'Delivery kept failing until the queue gave up', TRANSIENT, RETRY),
+    'delayed': (
+        'Not a bounce yet - the sending server is still retrying',
+        TRANSIENT, RETRY),
     'network_error': (
         'DNS or routing failure reaching the receiver', TRANSIENT, RETRY),
     'system_error': (
@@ -518,9 +525,12 @@ RULES = [
 
     # Phrases.  Order matters within the tier: the first rule to match the
     # remote half wins, so narrow phrases go above the broad ones.
+    # "Requested mail action aborted: exceeded storage allocation" is the
+    # reply text RFC 5321 section 4.2.3 gives for 552.  qmail turns it round.
     R(T_TEXT, r'over quota|quota exceeded|out of storage|mailbox (?:is )?full|'
               r'inode limit|blocks limit exceeded|insufficient system storage|'
-              r'mailbox has exceeded',
+              r'mailbox has exceeded|exceeded storage allocation|'
+              r'storage allocation exceeded',
       'mailbox_full', 'the receiver says the mailbox is full'),
     R(T_TEXT, r"domain (?:[\w.-]+ )?(?:does not|doesn'?t) exist|"
               r'host unknown|unrouteable domain|no such domain|'
@@ -607,7 +617,7 @@ RULES = [
               r'throttl|sending quota|exceeded the maximum',
       'rate_limited', "you exceeded the receiver's rate"),
     R(T_TEXT, r'message expired|delivery time expired|retry timeout|'
-              r'repeated attempts to deliver|'
+              r'repeated attempts to deliver|in the queue too long|'
               r'could not be delivered.*\bdays\b',
       'expired', 'the queue gave up after repeated attempts'),
     R(T_TEXT, r'virus|malware|infected', 'virus_detected',
@@ -621,6 +631,12 @@ RULES = [
     # Cloudflare Email Routing could not hand the message on.
     R(T_TEXT, r'Upstream error, please check', 'system_error',
       "the recipient's forwarding service failed"),
+    # A delay notice with no reason in it.  Last in the tier, so a notice
+    # that does say why (a full mailbox, a refused connection) keeps that.
+    R(T_TEXT, r'delivery incomplete|will retry for \d+ more hours|'
+              r'delivery (?:has been|is) delayed|'
+              r'has not yet been delivered',
+      'delayed', 'the sending server is still retrying'),
 
     # Signals that say something failed, but not why.
     R(T_GENERIC, r'\b5\.7\.1\b', 'blocked', 'generic policy refusal'),
@@ -661,6 +677,27 @@ quotacre = re.compile(r'\b5\.2\.2\b')
 # Gmail says so when an over-quota mailbox has also gone unused.
 inactivecre = re.compile(r'inactive|not been accessed|dormant|abandoned',
                          re.IGNORECASE)
+# Where a bounce starts quoting the message it returns.  Everything after is
+# your own mail: its DKIM-Signature and Received headers say nothing about
+# why it bounced.  Exchange, qmail and Exim, in that order.
+quotedcre = re.compile(
+    r'Original message headers:|'
+    r'-{2,} ?Below this line is a copy of the message|'
+    r'-{2,} ?This is a copy of the message', re.IGNORECASE)
+# The address forwards, and a later hop refused the forwarded copy.  Exchange
+# and Exim.
+forwardcre = re.compile(
+    r"couldn'?t be forwarded|cannot be forwarded|\(ultimately generated from ",
+    re.IGNORECASE)
+# A forwarded copy reaches the next server from the forwarder's IP, and
+# forwarding breaks SPF.  So a refusal over reverse DNS or SPF is about the
+# forwarder, and so is a block on an IP or network.  A block that names a URL
+# or domain, or a spam verdict on the message, is still about you.
+FORWARDER_FAULTS = ('require_ptr', 'auth_failure')
+FORWARDER_BLOCKS = ('blocklisted', 'blocked')
+forwarderipcre = re.compile(
+    r'part of their network|IP address|\bSPF\b|PTR record')
+namedcre = re.compile(r'\bURL\b|\bdomain\b', re.IGNORECASE)
 
 PROVIDERS = [
     ('microsoft', r'RESOLVER\.|STOREDRV\.|TRANSPORT\.RULES|TenantInbound|'
@@ -776,6 +813,9 @@ def classify(text, recipient_host=''):
         for the rule that matched.  Never raises.
     """
     text = (text or '').strip()
+    mo = quotedcre.search(text)
+    if mo and mo.start() > 0:
+        text = text[:mo.start()].rstrip()
     esc = smtp = hit = None
     provider = blocklist = evidence = ''
     if text:
@@ -803,6 +843,12 @@ def classify(text, recipient_host=''):
             evidence = f'{evidence} ... {mo.group(0)}'
             detail = ('permanently over quota and the receiver calls it '
                       'inactive')
+    if text and forwardcre.search(text) and (
+            reason in FORWARDER_FAULTS
+            or (reason in FORWARDER_BLOCKS and forwarderipcre.search(text)
+                and not namedcre.search(text))):
+        detail = f'forwarded copy refused ({reason}): {detail}'
+        reason = 'forward_refused'
 
     meaning, category, action = REASONS[reason]
     # A rule that only proves the text is ambiguous is not a confident call,

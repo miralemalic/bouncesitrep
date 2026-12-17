@@ -261,6 +261,168 @@ class TestMailboxFull(unittest.TestCase):
     def test_plain_over_quota_is_not_abandoned(self):
         self.assertEqual(reason_of('user is over quota'), 'mailbox_full')
 
+    def test_rfc5321_storage_allocation(self):
+        # 522 with 5.7.1 and nothing else would read as a policy block.
+        self.assertEqual(
+            reason_of('522 5.7.1 <a@example.com>: Recipient address '
+                      'rejected: Requested mail action aborted: exceeded '
+                      'storage allocation'),
+            'mailbox_full')
+
+    def test_qmail_storage_allocation(self):
+        self.assertEqual(
+            reason_of("<a@example.com>: Base directory of user is "
+                      "'/data/mail/a/'. Unable to deliver message, storage "
+                      'allocation exceeded.'),
+            'mailbox_full')
+
+
+QMAIL_FULL_WITH_COPY = (
+    "Hi. This is the qmail-send program at mail.example.net. I'm afraid I "
+    "wasn't able to deliver your message to the following addresses. This "
+    "is a permanent error; I've given up. Sorry it didn't work out. "
+    "<a@example.com>: Unable to deliver message, storage allocation "
+    'exceeded. --- Below this line is a copy of the message. Return-Path: '
+    '<b@example.org> Received: from mail-ot1-f41.google.com '
+    '(mail-ot1-f41.google.com [192.0.2.10]) DKIM-Signature: v=1; '
+    'a=rsa-sha256; d=example.org; Authentication-Results: spf=pass')
+
+
+class TestQuotedCopy(unittest.TestCase):
+    """A bounce that quotes the returned message carries your own headers.
+    Those say nothing about why it bounced."""
+
+    def test_own_dkim_header_is_not_an_auth_failure(self):
+        result = classify(QMAIL_FULL_WITH_COPY)
+        self.assertEqual(result['reason'], 'mailbox_full')
+        self.assertNotEqual(result['category'], bc.AUTH)
+
+    def test_own_received_header_does_not_name_the_rejector(self):
+        self.assertEqual(classify(QMAIL_FULL_WITH_COPY)['rejected_by'], '')
+
+    def test_exchange_original_headers(self):
+        self.assertEqual(
+            reason_of('Delivery has failed to these recipients or groups: '
+                      'a@example.com 550 5.1.10 RESOLVER.ADR.'
+                      'RecipientNotFound; Recipient not found by SMTP '
+                      'address lookup Original message headers: '
+                      'DKIM-Signature: v=1; d=example.org; '
+                      'X-Virus-Scanned: clean'),
+            'user_unknown')
+
+    def test_text_that_starts_with_the_marker_is_kept(self):
+        # Nothing before the marker: keep the text rather than classify
+        # nothing.
+        self.assertEqual(
+            reason_of('Original message headers: 550 5.1.1 user unknown'),
+            'user_unknown')
+
+
+EXIM_FORWARD = (
+    'This message was created automatically by mail delivery software. A '
+    'message that you sent could not be delivered to one or more of its '
+    'recipients. This is a permanent error. The following address(es) '
+    'failed: b@example.net (ultimately generated from a@example.com) host '
+    'mx.example.net [192.0.2.20] SMTP error from remote mail server after '
+    'end of data: ')
+
+
+class TestForwards(unittest.TestCase):
+    """The address forwards somewhere else and that hop refused the copy.
+    It arrives from the forwarder's IP with SPF broken by the forward, so
+    reverse DNS, SPF and IP blocks are about the forwarder.  A verdict on
+    the message or on a named domain is still about the sender."""
+
+    def test_forwarder_ip_on_a_block_list(self):
+        result = classify(
+            EXIM_FORWARD + '550 5.7.1 Unfortunately, messages from '
+            "[192.0.2.30] weren't sent. Please contact your Internet "
+            'service provider since part of their network is on our block '
+            'list (S3150).')
+        self.assertEqual(
+            (result['reason'], result['category'], result['action']),
+            ('forward_refused', bc.RECIPIENT, bc.REVIEW))
+
+    def test_forwarder_has_no_ptr(self):
+        self.assertEqual(
+            reason_of(EXIM_FORWARD + '550-5.7.25 [192.0.2.30] The IP '
+                      'address sending this message does not have a PTR '
+                      'record setup'),
+            'forward_refused')
+
+    def test_forward_breaks_spf(self):
+        self.assertEqual(
+            reason_of(EXIM_FORWARD + '550 Message Blocked Due to SPF.'),
+            'forward_refused')
+
+    def test_listed_url_is_still_yours(self):
+        result = classify(
+            EXIM_FORWARD + '550 A URL in this email (example.org) is '
+            'listed on multi.surbl.org')
+        self.assertEqual(result['reason'], 'blocklisted')
+
+    def test_listed_from_domain_is_still_yours(self):
+        self.assertEqual(
+            reason_of(EXIM_FORWARD + '550-Requested action not taken: '
+                      'mailbox unavailable 550 For explanation visit '
+                      'https://postmaster.gmx.net/en/case?c=r1102&i=ip'),
+            'blocklisted')
+
+    def test_spam_verdict_is_still_yours(self):
+        self.assertEqual(
+            reason_of(EXIM_FORWARD + '550 High probability of spam'),
+            'spam_detected')
+
+    def test_dead_forward_target_is_still_dead(self):
+        self.assertEqual(
+            reason_of(EXIM_FORWARD + '550 5.1.1 user unknown'),
+            'user_unknown')
+
+    def test_ptr_without_a_forward_is_yours(self):
+        self.assertEqual(
+            reason_of('550-5.7.25 The IP address sending this message does '
+                      'not have a PTR record setup'),
+            'require_ptr')
+
+    def test_never_pauses_a_domain(self):
+        self.assertNotEqual(
+            classify(EXIM_FORWARD + '550 Message Blocked Due to SPF.')
+            ['action'], bc.PAUSE)
+
+
+class TestDelays(unittest.TestCase):
+    """A delay notice is not a bounce.  The sender is still retrying."""
+
+    def test_gmail_delay_without_a_reason(self):
+        result = classify(
+            '** Delivery incomplete ** There was a temporary problem '
+            'delivering your message to a@example.com. Gmail will retry for '
+            "46 more hours. You'll be notified if the delivery fails "
+            'permanently.')
+        self.assertEqual(
+            (result['reason'], result['category'], result['action']),
+            ('delayed', bc.TRANSIENT, bc.RETRY))
+
+    def test_exim_delay_warning(self):
+        self.assertEqual(
+            reason_of('A message that you sent has not yet been delivered to '
+                      'one or more of its recipients after more than 24 '
+                      'hours on the queue'),
+            'delayed')
+
+    def test_delay_with_a_reason_keeps_the_reason(self):
+        self.assertEqual(
+            reason_of('** Delivery incomplete ** There was a temporary '
+                      "problem delivering your message. The recipient's "
+                      'inbox is out of storage space.'),
+            'mailbox_full')
+
+    def test_qmail_queue_timeout_is_expired(self):
+        self.assertEqual(
+            reason_of("I'm not going to try again; this message has been in "
+                      'the queue too long.'),
+            'expired')
+
 
 class TestBlocklists(unittest.TestCase):
 
